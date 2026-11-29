@@ -246,16 +246,38 @@ impl ConnectionEpoch {
     }
 }
 
-#[derive(Default)]
-pub struct AdapterSlot {
-    adapter: Option<Adapter>,
+#[derive(Clone, Debug)]
+pub struct AdapterSlot<M = Manager, A = Adapter> {
+    manager: Option<M>,
+    adapter: Option<A>,
     scan_active: bool,
 }
 
-impl AdapterSlot {
+impl<M, A> Default for AdapterSlot<M, A> {
+    fn default() -> Self {
+        Self {
+            manager: None,
+            adapter: None,
+            scan_active: false,
+        }
+    }
+}
+
+impl<M, A> AdapterSlot<M, A> {
+    /// Clear the cached adapter and scan state while retaining the BlueZ
+    /// `Manager`. On Linux `btleplug::platform::Manager::new()` spawns a
+    /// detached `dbus-tokio` background task whose D-Bus connection stays open
+    /// for the life of the process, so recreating `Manager` across retries or
+    /// `ble_supervisor_reinit` leaks D-Bus connections until `dbus-daemon` hits
+    /// `max_connections_per_user`.
     fn clear(&mut self) {
         self.adapter = None;
         self.scan_active = false;
+    }
+
+    fn clear_manager(&mut self) {
+        self.manager = None;
+        self.clear();
     }
 
     fn is_scan_active(&self) -> bool {
@@ -269,8 +291,23 @@ impl AdapterSlot {
 
 pub type SharedAdapter = Arc<Mutex<AdapterSlot>>;
 
-fn lock_slot(shared: &SharedAdapter) -> std::sync::MutexGuard<'_, AdapterSlot> {
+fn lock_slot<M, A>(
+    shared: &Arc<Mutex<AdapterSlot<M, A>>>,
+) -> std::sync::MutexGuard<'_, AdapterSlot<M, A>> {
     shared.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn is_dbus_transport_lost_message(message: &str) -> bool {
+    message.contains("org.freedesktop.DBus.Error.Disconnected")
+        || message.contains("D-Bus connection lost")
+        || message.contains("Read/write failed")
+        || message.contains("Sending message failed")
+        || message.contains("Disconnected from D-Bus")
+}
+
+fn is_dbus_transport_lost(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| is_dbus_transport_lost_message(&cause.to_string()))
 }
 
 pub struct BtleplugClient {
@@ -320,40 +357,108 @@ async fn connect_peripheral(peripheral: &Peripheral) -> Result<Characteristic> {
         .ok_or_else(|| anyhow!("Characteristic {CHARACTERISTIC_UUID} not found"))
 }
 
-/// Acquire the BlueZ adapter and its event stream, reusing a cached adapter
-/// across supervisor reinits and `run_loop` restarts so we do not open a new
-/// `Manager` / D-Bus session unless needed. If a cached adapter fails to
-/// produce an event stream, clear the slot so the next attempt rebuilds cleanly.
-async fn setup_central(shared_adapter: &SharedAdapter) -> Result<(Adapter, CentralEventStream)> {
+async fn setup_central_with<M, A, E, FNew, FutNew, FAdapters, FutAdapters, FEvents, FutEvents>(
+    shared_adapter: &Arc<Mutex<AdapterSlot<M, A>>>,
+    create_manager: FNew,
+    list_adapter: FAdapters,
+    subscribe_events: FEvents,
+) -> Result<(A, E)>
+where
+    M: Clone,
+    A: Clone,
+    FNew: FnOnce() -> FutNew,
+    FutNew: Future<Output = Result<M>>,
+    FAdapters: FnOnce(&M) -> FutAdapters,
+    FutAdapters: Future<Output = Result<A>>,
+    FEvents: FnOnce(&A) -> FutEvents,
+    FutEvents: Future<Output = Result<E>>,
+{
     let cached = lock_slot(shared_adapter).adapter.clone();
     if let Some(central) = cached {
-        return match central.events().await {
+        return match subscribe_events(&central).await {
             Ok(events) => Ok((central, events)),
-            Err(e) => {
-                lock_slot(shared_adapter).clear();
-                Err(e).context("failed to subscribe to adapter events")
+            Err(err) => {
+                let mut slot = lock_slot(shared_adapter);
+                if is_dbus_transport_lost(&err) {
+                    slot.clear_manager();
+                } else {
+                    slot.clear();
+                }
+                Err(err)
             }
         };
     }
 
-    let manager = Manager::new()
-        .await
-        .context("failed to create BlueZ manager")?;
-    let central = manager
-        .adapters()
-        .await
-        .context("failed to enumerate adapters")?
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow!("No Bluetooth adapter found"))?;
+    let cached_manager = lock_slot(shared_adapter).manager.clone();
+    let manager = match cached_manager {
+        Some(manager) => manager,
+        None => {
+            let manager = create_manager().await?;
+            lock_slot(shared_adapter).manager = Some(manager.clone());
+            manager
+        }
+    };
+
+    let central = match list_adapter(&manager).await {
+        Ok(central) => central,
+        Err(err) => {
+            if is_dbus_transport_lost(&err) {
+                lock_slot(shared_adapter).clear_manager();
+            }
+            return Err(err);
+        }
+    };
+
     // Subscribe before any scan: BlueZ synthesises discovery events for known
     // peripherals and replays them on a fresh subscription.
-    let events = central
-        .events()
-        .await
-        .context("failed to subscribe to adapter events")?;
+    let events = match subscribe_events(&central).await {
+        Ok(events) => events,
+        Err(err) => {
+            if is_dbus_transport_lost(&err) {
+                lock_slot(shared_adapter).clear_manager();
+            }
+            return Err(err);
+        }
+    };
     lock_slot(shared_adapter).adapter = Some(central.clone());
     Ok((central, events))
+}
+
+/// Acquire the BlueZ adapter and its event stream, reusing a cached `Manager`
+/// and adapter across supervisor reinits and `run_loop` restarts so we never
+/// leak D-Bus sessions when the peripheral is unreachable. Only a genuine
+/// D-Bus transport loss clears the cached `Manager`.
+async fn setup_central(shared_adapter: &SharedAdapter) -> Result<(Adapter, CentralEventStream)> {
+    setup_central_with(
+        shared_adapter,
+        || async {
+            Manager::new()
+                .await
+                .context("failed to create BlueZ manager")
+        },
+        |manager: &Manager| {
+            let manager = manager.clone();
+            async move {
+                manager
+                    .adapters()
+                    .await
+                    .context("failed to enumerate adapters")?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| anyhow!("No Bluetooth adapter found"))
+            }
+        },
+        |central: &Adapter| {
+            let central = central.clone();
+            async move {
+                central
+                    .events()
+                    .await
+                    .context("failed to subscribe to adapter events")
+            }
+        },
+    )
+    .await
 }
 
 async fn stop_scan_if_active(central: &Adapter, shared_adapter: &SharedAdapter) {
@@ -476,7 +581,7 @@ async fn supervise(
             stop_scan_if_active(&central, &shared_adapter).await;
 
             if stream_ended {
-                lock_slot(&shared_adapter).clear();
+                lock_slot(&shared_adapter).clear_manager();
                 let _ = status_tx
                     .send_replace(LinkStatus::Fatal("adapter event stream ended".to_string()));
                 attempt = 0;
@@ -527,7 +632,7 @@ async fn supervise(
             }
 
             if stream_ended {
-                lock_slot(&shared_adapter).clear();
+                lock_slot(&shared_adapter).clear_manager();
             }
 
             let connection_state = connection.lock().unwrap().take();
@@ -1018,14 +1123,14 @@ mod tests {
 
     #[test]
     fn adapter_slot_defaults_to_empty_and_inactive() {
-        let slot = AdapterSlot::default();
+        let slot = AdapterSlot::<u32, u32>::default();
         assert!(slot.adapter.is_none());
         assert!(!slot.is_scan_active());
     }
 
     #[test]
     fn adapter_slot_tracks_scan_active_and_clear_resets_state() {
-        let mut slot = AdapterSlot::default();
+        let mut slot = AdapterSlot::<u32, u32>::default();
         assert!(!slot.is_scan_active());
 
         slot.set_scan_active(true);
@@ -1057,5 +1162,99 @@ mod tests {
         recovered.clear();
         assert!(!recovered.is_scan_active());
         assert!(recovered.adapter.is_none());
+    }
+
+    #[tokio::test]
+    async fn repeated_reinit_clears_adapter_without_recreating_manager() {
+        let shared: Arc<Mutex<AdapterSlot<u32, u32>>> =
+            Arc::new(Mutex::new(AdapterSlot::default()));
+        let manager_creates = Arc::new(AtomicU64::new(0));
+        let adapter_lookups = Arc::new(AtomicU64::new(0));
+        let event_subscriptions = Arc::new(AtomicU64::new(0));
+
+        for iteration in 0..300u32 {
+            let mgr_cnt = Arc::clone(&manager_creates);
+            let adp_cnt = Arc::clone(&adapter_lookups);
+            let evt_cnt = Arc::clone(&event_subscriptions);
+
+            let (adapter, events) = setup_central_with(
+                &shared,
+                || async move {
+                    mgr_cnt.fetch_add(1, Ordering::SeqCst);
+                    Ok(1u32)
+                },
+                |_| async move {
+                    adp_cnt.fetch_add(1, Ordering::SeqCst);
+                    Ok(iteration)
+                },
+                |_| async move {
+                    evt_cnt.fetch_add(1, Ordering::SeqCst);
+                    Ok("events")
+                },
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(adapter, iteration);
+            assert_eq!(events, "events");
+            lock_slot(&shared).clear();
+        }
+
+        assert_eq!(manager_creates.load(Ordering::SeqCst), 1);
+        assert_eq!(adapter_lookups.load(Ordering::SeqCst), 300);
+        assert_eq!(event_subscriptions.load(Ordering::SeqCst), 300);
+    }
+
+    #[tokio::test]
+    async fn transient_adapter_or_event_errors_retain_manager_while_transport_loss_clears_it() {
+        let shared: Arc<Mutex<AdapterSlot<u32, u32>>> =
+            Arc::new(Mutex::new(AdapterSlot::default()));
+        let manager_creates = Arc::new(AtomicU64::new(0));
+
+        let err = setup_central_with(
+            &shared,
+            || {
+                let mgr_cnt = Arc::clone(&manager_creates);
+                async move { Ok(mgr_cnt.fetch_add(1, Ordering::SeqCst) as u32 + 1) }
+            },
+            |_| async { Err(anyhow!("No Bluetooth adapter found")) },
+            |_| async { Ok(()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("No Bluetooth adapter found"));
+        assert_eq!(lock_slot(&shared).manager, Some(1));
+
+        let (adapter, _) = setup_central_with(
+            &shared,
+            || {
+                let mgr_cnt = Arc::clone(&manager_creates);
+                async move { Ok(mgr_cnt.fetch_add(1, Ordering::SeqCst) as u32 + 1) }
+            },
+            |m| {
+                let m = *m;
+                async move { Ok(m * 10) }
+            },
+            |_| async { Ok(()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(adapter, 10);
+        assert_eq!(manager_creates.load(Ordering::SeqCst), 1);
+
+        let err = setup_central_with(
+            &shared,
+            || {
+                let mgr_cnt = Arc::clone(&manager_creates);
+                async move { Ok(mgr_cnt.fetch_add(1, Ordering::SeqCst) as u32 + 1) }
+            },
+            |_| async { Ok(99) },
+            |_| async { Err::<(), _>(anyhow!("org.freedesktop.DBus.Error.Disconnected: bye")) },
+        )
+        .await
+        .unwrap_err();
+        assert!(is_dbus_transport_lost(&err));
+        assert!(lock_slot(&shared).manager.is_none());
+        assert!(lock_slot(&shared).adapter.is_none());
     }
 }
